@@ -14,3 +14,8 @@ env/
 # Project-specific: ignore cafe SOP document
 Cafe refund SOP.pdf
 *.pdf
+
+# Node / chatbot
+node_modules/
+dist/
+.env

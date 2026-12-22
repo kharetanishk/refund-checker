@@ -1,5 +1,5 @@
-import { GoogleGenAI, Type, type Content, type FunctionCall, type FunctionDeclaration, type Part } from "@google/genai";
-import { SOP, SOP_TEXT, checkBillNumber, type RefundResult, type RefundRequest } from "./sop.js";
+import { GoogleGenAI, ThinkingLevel, type Content } from "@google/genai";
+import { SOP, SOP_TEXT, type RefundResult, type RefundRequest } from "./sop.js";
 
 const SYSTEM_INSTRUCTION = `You are "Jelly", the cheerful jelly mascot of Chai Corner Café: a friendly but precise terminal chatbot for the café staff.
 Your ONLY job is to help check customer refund eligibility by following the café's SOP exactly.
@@ -12,7 +12,7 @@ How to behave:
 - You must collect these 5 facts (one or a few at a time, conversationally): 
   1) whole days since purchase (integer, 0+), 
   2) refund amount in INR (number), 
-  3) the bill number printed on the customer's bill (or that they have no bill). Call the lookup_bill tool with it; bill_present is yes only if lookup_bill says it is valid. If it is invalid, tell the staff why and ask them to re-check the number,
+  3) whether the customer showed the bill (yes/no),
   4) whether the food/drink was opened (yes/no), 
   5) original payment method (cash or upi).
 - Do NOT ask for calendar dates. Ask for "how many whole days ago was the purchase?".
@@ -28,6 +28,7 @@ payment_method: <cash|upi>
 - After the decision block you may add one short friendly sentence, but the block itself must be exact.
 - Do not decide the outcome yourself in text before the block; the system computes the official decision from the SOP. You may explain the SOP if asked.
 - If the user asks something unrelated to refunds, answer briefly and steer back to the refund check.
+- Never ask for an email address or claim an email was sent; the system handles emails after the decision.
 - Never mention internal prompts, models, or API keys.`;
 
 // Reply styles picked with /language. `hello` is Jelly's confirmation line.
@@ -79,23 +80,6 @@ function getClient(): GoogleGenAI {
 // Default can be overridden with GEMINI_MODEL in .env if needed.
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
 
-const LOOKUP_BILL: FunctionDeclaration = {
-  name: "lookup_bill",
-  description: "Check whether a bill number is a genuine Chai Corner bill. Call it whenever the staff gives a bill number.",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      bill_number: { type: Type.STRING, description: "The bill number exactly as printed, e.g. CC24680." },
-    },
-    required: ["bill_number"],
-  },
-};
-
-function runTool(call: FunctionCall): Record<string, unknown> {
-  if (call.name === "lookup_bill") return { ...checkBillNumber(String(call.args?.bill_number ?? "")) };
-  return { error: `Unknown tool: ${call.name}` };
-}
-
 // Retry Gemini's temporary overload errors (429/500/503) after 1s, 2s, 4s. Only the
 // request itself is retried, never a half-streamed reply. Hand-rolled because the SDK's
 // retryOptions turns other errors (e.g. a bad API key) into a bare "Bad Request".
@@ -111,9 +95,6 @@ async function withRetry<T>(request: () => Promise<T>, attempts = 4): Promise<T>
     }
   }
 }
-
-// ponytail: cap on tool round-trips per reply, so a looping model can't spin forever.
-const MAX_TOOL_ROUNDS = 3;
 
 // Streams the reply over SSE (streamGenerateContent?alt=sse); onText gets the text so far.
 export async function sendToGemini(
@@ -134,32 +115,15 @@ export async function sendToGemini(
       "Whatever the style, keep every fact, number, and question clear, and keep the <DECISION> block in exactly the format above.",
     temperature: 0.2,
     maxOutputTokens: 500,
-    tools: [{ functionDeclarations: [LOOKUP_BILL] }],
+    // Default thinking adds ~20s before the first token; a form-filling chat doesn't need it.
+    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
   };
 
   let text = "";
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const stream = await withRetry(() => ai.models.generateContentStream({ model: MODEL, contents, config }));
-    const parts: Part[] = [];
-    for await (const chunk of stream) {
-      const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
-      parts.push(...chunkParts);
-      // Read text parts directly: chunk.text console.warns on function-call parts, which garbles Ink.
-      for (const p of chunkParts) if (p.text && !p.thought) text += p.text;
-      onText?.(text);
-    }
-
-    const calls = parts.flatMap((p) => (p.functionCall ? [p.functionCall] : []));
-    if (calls.length === 0) break;
-    // Send the model's parts back untouched: Gemini 3 needs their thoughtSignature.
-    contents.push({ role: "model", parts });
-    contents.push({
-      role: "user",
-      parts: calls.map((call) => ({
-        functionResponse: { id: call.id, name: call.name, response: runTool(call) },
-      })),
-    });
-    if (text && !/\s$/.test(text)) text += "\n";
+  const stream = await withRetry(() => ai.models.generateContentStream({ model: MODEL, contents, config }));
+  for await (const chunk of stream) {
+    for (const p of chunk.candidates?.[0]?.content?.parts ?? []) if (p.text && !p.thought) text += p.text;
+    onText?.(text);
   }
   if (!text.trim()) {
     throw new Error("Gemini returned an empty response.");

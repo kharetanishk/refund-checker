@@ -45,9 +45,19 @@ Flags:
 - `--bill-present` — flag: customer showed the bill
 - `--opened` — flag: the food/drink was opened
 - `--payment-method` — `cash` or `upi`
+- `--customer-email` — customer email (used when the decision is APPROVE)
+- `--act-on-json` — act on a decision JSON payload (for agent/scripted handoff)
 
-Both modes print the same decision report with the reasons (plus the refund
-method for approvals).
+Both modes print the same decision report, emit a `DECISION_JSON` block, then
+act on the decision:
+
+- `REJECT` — prints the rejection message to the screen.
+- `APPROVE` — asks for the customer's email (or uses `--customer-email`) and
+  sends a confirmation via Resend.
+- `ASK_MANAGER` — emails the manager (`MANAGER_MAIL` from `.env`) via Resend.
+
+Email config is read from `.env` / environment: `RESEND_API_KEY`, `SENDER_MAIL`,
+`MANAGER_MAIL`.
 
 ## Business rules (from the SOP)
 

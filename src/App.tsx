@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Box, Static, Text, useApp, useInput, useStdout } from "ink";
 import TextInput from "ink-text-input";
 import Spinner from "ink-spinner";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   evaluateRefund,
   formatDecision,
@@ -19,19 +21,31 @@ import {
   type ChatMessage,
   type Language,
 } from "./ai.js";
+import { decisionJson, isEmail, sendDecisionMail } from "./mail.js";
+
+const execFileAsync = promisify(execFile);
+
+type ActionStatus =
+  | { kind: "idle" }
+  | { kind: "awaiting_email" }
+  | { kind: "sending" }
+  | { kind: "sent"; message: string }
+  | { kind: "error"; message: string };
 
 type Msg = {
   role: "user" | "assistant" | "system";
   text: string;
   // Set on the reply that carried a <DECISION> block; drawn as the coloured decision box.
   decision?: { request: RefundRequest; result: RefundResult };
+  // Result of acting on the decision (reject message / email send).
+  action?: ActionStatus;
 };
 
 const WELCOME: Msg = {
   role: "assistant",
   text:
     "Namaste! I'm Jelly, your Chai Corner refund buddy. I'll help you check if a refund can be approved.\n" +
-    "To start, how many whole days ago was the purchase? (I’ll also need the amount, the bill number, whether the item was opened, and the original payment method: cash or UPI.)",
+    "To start, how many whole days ago was the purchase? (I’ll also need the amount, whether the bill was shown, whether the item was opened, and the original payment method: cash or UPI.)",
 };
 
 // Chai Corner's mascot. Plain ASCII so every terminal draws it the same width.
@@ -47,7 +61,6 @@ const JELLY_GAP = " ".repeat(15);
 
 const TIPS = [
   "Tip: /language switches Jelly to Chapri or Baby mode 😎",
-  "Tip: keep the bill number handy, e.g. CC24680",
   "Tip: /reset starts a fresh refund check",
 ];
 
@@ -159,6 +172,11 @@ function DecisionView({
       {result.decision === "ASK_MANAGER" ? (
         <Text color="yellow">Next step: get manager approval (amount is above ₹{SOP.managerApprovalThreshold}).</Text>
       ) : null}
+      {result.decision === "REJECT" ? (
+        <Text color="red" bold>
+          Your refund cannot be processed.
+        </Text>
+      ) : null}
     </Box>
   );
 }
@@ -179,6 +197,13 @@ function MessageBubble({ msg }: { msg: Msg }) {
       </Text>
       {msg.text ? <Text>{msg.text}</Text> : null}
       {msg.decision ? <DecisionView request={msg.decision.request} result={msg.decision.result} /> : null}
+      {msg.action?.kind === "sending" ? (
+        <Text color="green">
+          <Spinner type="dots" /> <Text dimColor>Sending email...</Text>
+        </Text>
+      ) : null}
+      {msg.action?.kind === "sent" ? <Text color="green">{msg.action.message}</Text> : null}
+      {msg.action?.kind === "error" ? <Text color="red">Email error: {msg.action.message}</Text> : null}
     </Box>
   );
 }
@@ -198,6 +223,42 @@ function tailRows(text: string, cols: number, maxRows: number): string {
   return (start > 0 ? "…\n" : "") + lines.slice(start).join("\n");
 }
 
+function buildDecisionPayload(request: RefundRequest, result: RefundResult) {
+  return {
+    decision: result.decision,
+    reasons: result.reasons,
+    request: {
+      days_since_purchase: request.daysSincePurchase,
+      amount_inr: request.amount,
+      bill_present: request.billPresent,
+      item_opened: request.itemOpened,
+      payment_method: request.paymentMethod,
+    },
+  };
+}
+
+async function actOnDecision(
+  request: RefundRequest,
+  result: RefundResult,
+  customerEmail?: string
+): Promise<string> {
+  const payload = JSON.stringify(buildDecisionPayload(request, result));
+  const args = ["refund.py", "--act-on-json", payload];
+  if (customerEmail) args.push("--customer-email", customerEmail);
+  const { stdout } = await execFileAsync("python3", args, {
+    cwd: process.cwd(),
+    timeout: 60000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  // Pull the human-facing action line (last non-empty line) for the UI.
+  const lines = stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const meaningful = lines.filter((line) => !line.startsWith("{") && !line.startsWith("}") && line !== "DECISION_JSON:" && !line.startsWith('"'));
+  return meaningful[meaningful.length - 1] || "Done.";
+}
+
 export default function App() {
   const { exit } = useApp();
   const [messages, setMessages] = useState<Msg[]>([WELCOME]);
@@ -211,6 +272,12 @@ export default function App() {
   const [picker, setPicker] = useState<number | null>(null);
   // Reply text arriving over SSE; moved into `messages` once complete.
   const [streaming, setStreaming] = useState("");
+  // When an APPROVE decision needs the customer's email.
+  const [pendingEmail, setPendingEmail] = useState<{ request: RefundRequest; result: RefundResult } | null>(null);
+  // Approved decision (JSON) waiting for the customer's email address; null when none.
+  const [awaitingEmail, setAwaitingEmail] = useState<string | null>(null);
+  // Decisions already emailed, so a repeated <DECISION> block can't send twice. Cleared on /reset.
+  const mailed = useRef(new Set<string>());
   const { stdout } = useStdout();
 
   useInput((inputKey, key) => {
@@ -248,9 +315,81 @@ export default function App() {
     { isActive: picker !== null }
   );
 
+  // Status lines use the "system" role, which is never sent to Gemini (keeps customer emails private).
+  const note = (text: string) => setMessages((prev) => [...prev, { role: "system", text }]);
+
+  const sendMail = async (json: string, customerEmail?: string) => {
+    try {
+      const status = await sendDecisionMail(json, customerEmail);
+      mailed.current.add(json);
+      setAwaitingEmail(null);
+      note(`✉ ${status}`);
+    } catch (e) {
+      note(
+        `✉ Email NOT sent: ${e instanceof Error ? e.message : String(e)}\n` +
+          (customerEmail
+            ? "Enter the customer's email to try again, or /skip."
+            : "Please contact the manager directly.")
+      );
+    }
+  };
+
+  const submitCustomerEmail = async (email: string) => {
+    if (!pendingEmail) return;
+    const { request, result } = pendingEmail;
+    const trimmed = email.trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(trimmed)) {
+      setError("Please enter a valid email address (e.g. name@example.com).");
+      return;
+    }
+    setError(null);
+    setMessages((prev) => [...prev, { role: "user", text: trimmed }]);
+    setMessages((prev) => [
+      ...prev,
+      { role: "assistant", text: "Sending your refund confirmation...", action: { kind: "sending" } },
+    ]);
+    setBusy(true);
+    try {
+      const message = await actOnDecision(request, result, trimmed);
+      setMessages((prev) => {
+        const next = [...prev];
+        // attach status to the last assistant action message
+        for (let i = next.length - 1; i >= 0; i--) {
+          if (next[i].role === "assistant" && next[i].action?.kind === "sending") {
+            next[i] = { ...next[i], text: "", action: { kind: "sent", message } };
+            break;
+          }
+        }
+        return next;
+      });
+      setPendingEmail(null);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setMessages((prev) => {
+        const next = [...prev];
+        for (let i = next.length - 1; i >= 0; i--) {
+          if (next[i].role === "assistant" && next[i].action?.kind === "sending") {
+            next[i] = { ...next[i], text: "", action: { kind: "error", message: msg } };
+            break;
+          }
+        }
+        return next;
+      });
+      setPendingEmail(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSubmit = async (value: string) => {
     const trimmed = value.trim();
     if (!trimmed || busy) return;
+
+    if (pendingEmail) {
+      setInput("");
+      await submitCustomerEmail(trimmed);
+      return;
+    }
 
     if (trimmed.toLowerCase() === "/exit" || trimmed.toLowerCase() === "exit" || trimmed.toLowerCase() === "quit") {
       exit();
@@ -268,6 +407,23 @@ export default function App() {
       setSession((n) => n + 1);
       setError(null);
       setInput("");
+      setAwaitingEmail(null);
+      mailed.current.clear();
+      return;
+    }
+
+    if (awaitingEmail) {
+      setInput("");
+      if (trimmed.toLowerCase() === "/skip") {
+        setAwaitingEmail(null);
+        note("Skipped: no confirmation email sent.");
+      } else if (!isEmail(trimmed)) {
+        note("Please enter a valid email address (e.g. name@example.com), or /skip.");
+      } else {
+        setBusy(true);
+        await sendMail(awaitingEmail, trimmed);
+        setBusy(false);
+      }
       return;
     }
 
@@ -306,6 +462,15 @@ export default function App() {
       if (parsed) {
         const decision = { request: parsed.request, result: evaluateRefund(parsed.request) };
         setMessages((prev) => [...prev, { role: "assistant", text: visible, decision }]);
+        const json = decisionJson(decision.request, decision.result);
+        if (decision.result.decision !== "REJECT" && mailed.current.has(json)) {
+          note("Email already sent for these details. Use /reset for a new refund.");
+        } else if (decision.result.decision === "ASK_MANAGER") {
+          await sendMail(json);
+        } else if (decision.result.decision === "APPROVE") {
+          setAwaitingEmail(json);
+          note("Enter the customer's email to send the confirmation, or /skip.");
+        }
       } else {
         setMessages((prev) => [...prev, { role: "assistant", text: visible || reply }]);
       }
@@ -408,7 +573,9 @@ export default function App() {
               value={input}
               onChange={setInput}
               onSubmit={handleSubmit}
-              placeholder="Type your answer... (or /language, /reset, /exit)"
+              placeholder={
+                awaitingEmail ? "Customer email... (or /skip)" : "Type your answer... (or /language, /reset, /exit)"
+              }
             />
           </Box>
         )}

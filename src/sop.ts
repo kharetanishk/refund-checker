@@ -66,26 +66,6 @@ export function evaluateRefund(request: RefundRequest): RefundResult {
   };
 }
 
-export interface BillCheck {
-  valid: boolean;
-  reason: string;
-}
-
-// Bill number format: 2 capital letters + 5 digits whose sum is even, e.g. "CC24680".
-export function checkBillNumber(raw: string): BillCheck {
-  const bill = raw.trim();
-  if (!/^[A-Z]{2}[0-9]{5}$/.test(bill)) {
-    return {
-      valid: false,
-      reason: `"${bill}" is not a bill number: it must be 2 capital letters followed by 5 digits (e.g. CC24680).`,
-    };
-  }
-  const sum = [...bill.slice(2)].reduce((total, d) => total + Number(d), 0);
-  return sum % 2 === 0
-    ? { valid: true, reason: `${bill} is a valid Chai Corner bill.` }
-    : { valid: false, reason: `${bill} is not genuine: its digits add up to ${sum}, but a real bill's digits always add up to an even number.` };
-}
-
 export function formatDecision(request: RefundRequest, result: RefundResult): string {
   const rule = "=".repeat(52);
   const lines: string[] = [rule, "REFUND CHECK", rule, `Result : ${result.decision}`];

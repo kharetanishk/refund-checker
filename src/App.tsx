@@ -2,8 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { Box, Static, Text, useApp, useInput, useStdout } from "ink";
 import TextInput from "ink-text-input";
 import Spinner from "ink-spinner";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import {
   evaluateRefund,
   formatDecision,
@@ -23,22 +21,11 @@ import {
 } from "./ai.js";
 import { decisionJson, isEmail, sendDecisionMail } from "./mail.js";
 
-const execFileAsync = promisify(execFile);
-
-type ActionStatus =
-  | { kind: "idle" }
-  | { kind: "awaiting_email" }
-  | { kind: "sending" }
-  | { kind: "sent"; message: string }
-  | { kind: "error"; message: string };
-
 type Msg = {
   role: "user" | "assistant" | "system";
   text: string;
   // Set on the reply that carried a <DECISION> block; drawn as the coloured decision box.
   decision?: { request: RefundRequest; result: RefundResult };
-  // Result of acting on the decision (reject message / email send).
-  action?: ActionStatus;
 };
 
 const WELCOME: Msg = {
@@ -197,13 +184,6 @@ function MessageBubble({ msg }: { msg: Msg }) {
       </Text>
       {msg.text ? <Text>{msg.text}</Text> : null}
       {msg.decision ? <DecisionView request={msg.decision.request} result={msg.decision.result} /> : null}
-      {msg.action?.kind === "sending" ? (
-        <Text color="green">
-          <Spinner type="dots" /> <Text dimColor>Sending email...</Text>
-        </Text>
-      ) : null}
-      {msg.action?.kind === "sent" ? <Text color="green">{msg.action.message}</Text> : null}
-      {msg.action?.kind === "error" ? <Text color="red">Email error: {msg.action.message}</Text> : null}
     </Box>
   );
 }
@@ -223,42 +203,6 @@ function tailRows(text: string, cols: number, maxRows: number): string {
   return (start > 0 ? "…\n" : "") + lines.slice(start).join("\n");
 }
 
-function buildDecisionPayload(request: RefundRequest, result: RefundResult) {
-  return {
-    decision: result.decision,
-    reasons: result.reasons,
-    request: {
-      days_since_purchase: request.daysSincePurchase,
-      amount_inr: request.amount,
-      bill_present: request.billPresent,
-      item_opened: request.itemOpened,
-      payment_method: request.paymentMethod,
-    },
-  };
-}
-
-async function actOnDecision(
-  request: RefundRequest,
-  result: RefundResult,
-  customerEmail?: string
-): Promise<string> {
-  const payload = JSON.stringify(buildDecisionPayload(request, result));
-  const args = ["refund.py", "--act-on-json", payload];
-  if (customerEmail) args.push("--customer-email", customerEmail);
-  const { stdout } = await execFileAsync("python3", args, {
-    cwd: process.cwd(),
-    timeout: 60000,
-    maxBuffer: 2 * 1024 * 1024,
-  });
-  // Pull the human-facing action line (last non-empty line) for the UI.
-  const lines = stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const meaningful = lines.filter((line) => !line.startsWith("{") && !line.startsWith("}") && line !== "DECISION_JSON:" && !line.startsWith('"'));
-  return meaningful[meaningful.length - 1] || "Done.";
-}
-
 export default function App() {
   const { exit } = useApp();
   const [messages, setMessages] = useState<Msg[]>([WELCOME]);
@@ -272,8 +216,6 @@ export default function App() {
   const [picker, setPicker] = useState<number | null>(null);
   // Reply text arriving over SSE; moved into `messages` once complete.
   const [streaming, setStreaming] = useState("");
-  // When an APPROVE decision needs the customer's email.
-  const [pendingEmail, setPendingEmail] = useState<{ request: RefundRequest; result: RefundResult } | null>(null);
   // Approved decision (JSON) waiting for the customer's email address; null when none.
   const [awaitingEmail, setAwaitingEmail] = useState<string | null>(null);
   // Decisions already emailed, so a repeated <DECISION> block can't send twice. Cleared on /reset.
@@ -334,62 +276,9 @@ export default function App() {
     }
   };
 
-  const submitCustomerEmail = async (email: string) => {
-    if (!pendingEmail) return;
-    const { request, result } = pendingEmail;
-    const trimmed = email.trim();
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(trimmed)) {
-      setError("Please enter a valid email address (e.g. name@example.com).");
-      return;
-    }
-    setError(null);
-    setMessages((prev) => [...prev, { role: "user", text: trimmed }]);
-    setMessages((prev) => [
-      ...prev,
-      { role: "assistant", text: "Sending your refund confirmation...", action: { kind: "sending" } },
-    ]);
-    setBusy(true);
-    try {
-      const message = await actOnDecision(request, result, trimmed);
-      setMessages((prev) => {
-        const next = [...prev];
-        // attach status to the last assistant action message
-        for (let i = next.length - 1; i >= 0; i--) {
-          if (next[i].role === "assistant" && next[i].action?.kind === "sending") {
-            next[i] = { ...next[i], text: "", action: { kind: "sent", message } };
-            break;
-          }
-        }
-        return next;
-      });
-      setPendingEmail(null);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setMessages((prev) => {
-        const next = [...prev];
-        for (let i = next.length - 1; i >= 0; i--) {
-          if (next[i].role === "assistant" && next[i].action?.kind === "sending") {
-            next[i] = { ...next[i], text: "", action: { kind: "error", message: msg } };
-            break;
-          }
-        }
-        return next;
-      });
-      setPendingEmail(null);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleSubmit = async (value: string) => {
     const trimmed = value.trim();
     if (!trimmed || busy) return;
-
-    if (pendingEmail) {
-      setInput("");
-      await submitCustomerEmail(trimmed);
-      return;
-    }
 
     if (trimmed.toLowerCase() === "/exit" || trimmed.toLowerCase() === "exit" || trimmed.toLowerCase() === "quit") {
       exit();

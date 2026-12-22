@@ -3,6 +3,9 @@
 This app tells café staff if a customer can get a refund.
 You answer a few questions, and it gives the answer.
 
+This is a sample solution for an assignment. Read it to understand the idea,
+then try to build your own.
+
 ## Refund rules
 
 1. The purchase must be 7 days old or less.
@@ -17,6 +20,30 @@ You answer a few questions, and it gives the answer.
 | `APPROVE` | Refund is allowed | The customer gets an email |
 | `REJECT` | Refund is not allowed | A message shows on the screen |
 | `ASK_MANAGER` | Manager must decide | The manager gets an email |
+
+## How it works
+
+1. You chat with the bot. The AI (Gemini) asks for 5 facts: days since purchase,
+   amount, bill shown or not, item opened or not, and payment method.
+2. When the AI has all 5 facts, it writes them in a fixed format called a
+   `<DECISION>` block.
+3. Normal code reads that block and checks the refund rules.
+4. The code shows the answer and sends an email if needed.
+
+**Main idea:** the AI only collects the facts. The code makes the decision.
+AI can make mistakes, but code follows the rules the same way every time.
+
+## Files
+
+Read them in this order:
+
+| File | What it does |
+| --- | --- |
+| `src/sop.ts` | The refund rules for the chatbot |
+| `src/ai.ts` | Talks to Gemini and tells it how to behave |
+| `src/App.tsx` | The chat screen in the terminal |
+| `src/mail.ts` | Asks `refund.py` to send the email |
+| `refund.py` | Sends emails. Also works alone, with its own copy of the rules |
 
 ## What you need
 
